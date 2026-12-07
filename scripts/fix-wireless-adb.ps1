@@ -59,13 +59,23 @@ function Invoke-Adb {
     }
     $adbArgs += $Arguments
 
-    $output = & adb @adbArgs 2>&1
-    $exitCode = $LASTEXITCODE
-    if (-not $IgnoreExitCode -and $exitCode -ne 0) {
-        $joined = ($output | Out-String).Trim()
-        throw "adb $($adbArgs -join ' ') failed (exit $exitCode): $joined"
+    $previousErrorAction = $ErrorActionPreference
+    $output = $null
+    $exitCode = 1
+    try {
+        $ErrorActionPreference = "Continue"
+        $output = & adb @adbArgs 2>&1
+        $exitCode = $LASTEXITCODE
     }
-    return ($output | Out-String).Trim()
+    finally {
+        $ErrorActionPreference = $previousErrorAction
+    }
+
+    $text = (($output | ForEach-Object { "$_" }) -join "`n").Trim()
+    if (-not $IgnoreExitCode -and $exitCode -ne 0) {
+        throw "adb $($adbArgs -join ' ') failed (exit $exitCode): $text"
+    }
+    return $text
 }
 
 function Get-TargetDeviceSerial {
@@ -75,13 +85,25 @@ function Get-TargetDeviceSerial {
     #>
     param([string]$RequestedSerial)
 
-    $rawDevices = & adb devices 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to run 'adb devices': $($rawDevices | Out-String)"
+    $previousErrorAction = $ErrorActionPreference
+    $rawDevices = $null
+    $devicesExitCode = 1
+    try {
+        $ErrorActionPreference = "Continue"
+        $rawDevices = & adb devices 2>&1
+        $devicesExitCode = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $previousErrorAction
+    }
+
+    $rawDevicesText = ($rawDevices | ForEach-Object { "$_" }) -join "`n"
+    if ($devicesExitCode -ne 0) {
+        throw "Failed to run 'adb devices': $rawDevicesText"
     }
 
     $entries = @()
-    foreach ($line in ($rawDevices -split "`r?`n")) {
+    foreach ($line in ($rawDevicesText -split "`r?`n")) {
         if ($line -match '^\s*(\S+)\s+(device|unauthorized|offline|recovery|sideload|authorizing)\s*$') {
             $entries += [PSCustomObject]@{
                 Serial = $Matches[1]

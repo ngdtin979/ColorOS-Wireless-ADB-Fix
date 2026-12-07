@@ -1,0 +1,174 @@
+name: Lint and Mock Device Tests
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  test-shell:
+    name: POSIX Shell Lint & Mock Test (Ubuntu)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check POSIX shell syntax and ShellCheck
+        run: |
+          sh -n scripts/trust-current-wifi.sh
+          shellcheck -s sh scripts/trust-current-wifi.sh
+
+      - name: Run mock Android device tests for trust-current-wifi.sh
+        run: |
+          set -euo pipefail
+          MOCK_ROOT="$(mktemp -d)"
+          trap 'rm -rf "$MOCK_ROOT"' EXIT
+          MOCK_BIN="$MOCK_ROOT/bin"
+          mkdir -p "$MOCK_BIN"
+          printf '0\n' > "$MOCK_ROOT/state"
+          : > "$MOCK_ROOT/keystore"
+
+          cat <<'EOF' > "$MOCK_BIN/dumpsys"
+          #!/usr/bin/env bash
+          if [ "${1:-}" = "wifi" ]; then
+            echo 'mWifiInfo SSID: "TestAP", BSSID: AA:BB:CC:DD:EE:FF, MAC: 02:00:00:00:00:00'
+          elif [ "${1:-}" = "adb" ]; then
+            echo "keystore=$(cat "$MOCK_ROOT/keystore")"
+          fi
+          EOF
+
+          cat <<'EOF' > "$MOCK_BIN/settings"
+          #!/usr/bin/env bash
+          if [ "${1:-}" = "get" ] && [ "${2:-}" = "global" ] && [ "${3:-}" = "adb_wifi_enabled" ]; then
+            cat "$MOCK_ROOT/state"
+          elif [ "${1:-}" = "put" ] && [ "${2:-}" = "global" ] && [ "${3:-}" = "adb_wifi_enabled" ]; then
+            printf '%s\n' "${4:-0}" > "$MOCK_ROOT/state"
+          fi
+          EOF
+
+          cat <<'EOF' > "$MOCK_BIN/service"
+          #!/usr/bin/env bash
+          if [ "${1:-}" = "call" ] && [ "${2:-}" = "adb" ] && [ "${3:-}" = "4" ]; then
+            if [ "${4:-}" = "i32" ] && [ "${5:-}" = "1" ] && [ "${6:-}" = "s16" ]; then
+              printf '%s\n' "${7:-}" > "$MOCK_ROOT/keystore"
+              printf '1\n' > "$MOCK_ROOT/state"
+              echo "Result: Parcel( 00000000    '....')"
+            fi
+          elif [ "${1:-}" = "call" ] && [ "${2:-}" = "adb" ] && [ "${3:-}" = "10" ]; then
+            echo "Result: Parcel( 00000000 00009c41   '....A...')"
+          fi
+          EOF
+
+          cat <<'EOF' > "$MOCK_BIN/ip"
+          #!/usr/bin/env bash
+          echo "2: wlan0: <BROADCAST,MULTICAST,UP> inet 192.168.1.50/24 brd 192.168.1.255 scope global wlan0"
+          EOF
+
+          cat <<'EOF' > "$MOCK_BIN/sleep"
+          #!/usr/bin/env bash
+          exit 0
+          EOF
+
+          chmod +x "$MOCK_BIN/"*
+          export MOCK_ROOT
+          export PATH="$MOCK_BIN:$PATH"
+
+          dry_out="$(sh scripts/trust-current-wifi.sh --dry-run)"
+          echo "$dry_out"
+          echo "$dry_out" | grep -qF "Detected BSSID    : aa:bb:cc:dd:ee:ff"
+
+          apply_out="$(sh scripts/trust-current-wifi.sh)"
+          echo "$apply_out"
+          echo "$apply_out" | grep -qF "SUCCESS: BSSID aa:bb:cc:dd:ee:ff trusted. Wireless Debugging active on 192.168.1.50:40001"
+
+          if sh scripts/trust-current-wifi.sh 02:00:00:00:00:00 >/dev/null 2>&1; then
+            echo "[ERROR] Placeholder BSSID should have been rejected"
+            exit 1
+          fi
+
+  test-powershell:
+    name: PowerShell 5.1 & 7 Lint + Mock ADB Test (Windows)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check PowerShell 5.1 and PowerShell 7 syntax
+        shell: pwsh
+        run: |
+          $script = (Resolve-Path "scripts/fix-wireless-adb.ps1").Path
+          foreach ($shellExe in @("powershell.exe", "pwsh")) {
+            & $shellExe -NoProfile -Command "
+              `$errors = `$null; `$tokens = `$null
+              [void][System.Management.Automation.Language.Parser]::ParseFile('$script', [ref]`$tokens, [ref]`$errors)
+              if (`$errors.Count -gt 0) { `$errors | ForEach-Object { Write-Error `$_.Message }; exit 1 }
+              Write-Output '$shellExe syntax OK'
+            "
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Run Windows PowerShell 5.1 end-to-end mock ADB test
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $mockRoot = Join-Path $env:TEMP ("coloros-mock-" + [guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $mockRoot -Force | Out-Null
+          try {
+            Set-Content -Path (Join-Path $mockRoot "state.txt") -Value "0" -NoNewline
+            Set-Content -Path (Join-Path $mockRoot "keystore.txt") -Value "" -NoNewline
+            $mockScript = @'
+          param([Parameter(ValueFromRemainingArguments = $true)][string[]]$Rest)
+          $stateFile = Join-Path $env:MOCK_ADB_DIR "state.txt"
+          $keystoreFile = Join-Path $env:MOCK_ADB_DIR "keystore.txt"
+          $idx = 0
+          if ($Rest.Count -ge 2 -and $Rest[0] -eq "-s") { $idx = 2 }
+          $cmd = if ($idx -lt $Rest.Count) { $Rest[$idx] } else { "" }
+          if ($cmd -eq "devices") {
+            [Console]::Error.WriteLine("* daemon not running; starting now at tcp:5037")
+            [Console]::Error.WriteLine("* daemon started successfully")
+            Write-Output "List of devices attached"
+            Write-Output "MOCKSERIAL01`tdevice"
+            exit 0
+          }
+          if ($cmd -eq "shell") {
+            $sub = ($Rest[($idx + 1)..($Rest.Count - 1)]) -join " "
+            if ($sub -eq "getprop ro.build.version.sdk") { Write-Output "31"; exit 0 }
+            if ($sub -eq "dumpsys wifi") { Write-Output 'mWifiInfo SSID: "TestAP", BSSID: AA:BB:CC:DD:EE:FF, MAC: 02:00:00:00:00:00'; exit 0 }
+            if ($sub -eq "ip -4 addr show wlan0") { Write-Output "2: wlan0: inet 192.168.1.50/24"; exit 0 }
+            if ($sub -eq "dumpsys dropbox") { Write-Output "2026-12-01 10:00:00 system_app_crash (text, 100 bytes)"; exit 0 }
+            if ($sub -eq "settings get global adb_wifi_enabled") { Get-Content -Raw $stateFile; exit 0 }
+            if ($sub -match '^settings put global adb_wifi_enabled (\d+)$') { Set-Content -Path $stateFile -Value $Matches[1] -NoNewline; exit 0 }
+            if ($sub -match '^service call adb 4 i32 1 s16 ([0-9a-fA-F:]+)$') {
+              Set-Content -Path $keystoreFile -Value $Matches[1] -NoNewline
+              Set-Content -Path $stateFile -Value "1" -NoNewline
+              Write-Output "Result: Parcel( 00000000    '....')"
+              exit 0
+            }
+            if ($sub -eq "service call adb 10") { Write-Output "Result: Parcel( 00000000 00009c41   '....A...')"; exit 0 }
+            if ($sub -eq "dumpsys adb") { Write-Output ("keystore=" + (Get-Content -Raw $keystoreFile)); exit 0 }
+          }
+          exit 1
+          '@
+            Set-Content -Path (Join-Path $mockRoot "mock_adb.ps1") -Value $mockScript
+            Set-Content -Path (Join-Path $mockRoot "adb.cmd") -Value ("@echo off`r`npowershell -NoProfile -ExecutionPolicy Bypass -File `"%~dp0mock_adb.ps1`" %*") -Encoding Ascii
+
+            $env:MOCK_ADB_DIR = $mockRoot
+            $env:PATH = "$mockRoot;$env:PATH"
+
+            $dryOut = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "scripts\fix-wireless-adb.ps1" -DryRun
+            if ($LASTEXITCODE -ne 0) { throw "DryRun failed with exit $LASTEXITCODE" }
+
+            $applyOut = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "scripts\fix-wireless-adb.ps1" -VerifyToggle
+            if ($LASTEXITCODE -ne 0) { throw "VerifyToggle failed with exit $LASTEXITCODE" }
+            $joined = ($applyOut | Out-String)
+            Write-Output $joined
+            if ($joined -notmatch 'Toggle verification passed with zero new crashes') { throw "Missing toggle confirmation" }
+            if ($joined -notmatch '192\.168\.1\.50:40001') { throw "Missing active endpoint 192.168.1.50:40001" }
+          }
+          finally {
+            Remove-Item -Recurse -Force $mockRoot -ErrorAction SilentlyContinue
+          }

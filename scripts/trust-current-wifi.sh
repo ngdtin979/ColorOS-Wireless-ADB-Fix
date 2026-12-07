@@ -27,6 +27,15 @@ Environment variables:
 EOF
 }
 
+is_positive_int() {
+    case "$1" in
+        ""|*[!0-9]*)
+            return 1
+            ;;
+    esac
+    [ "$1" -gt 0 ]
+}
+
 while [ $# -gt 0 ]; do
     case "$1" in
         -n|--dry-run)
@@ -48,6 +57,11 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+if ! is_positive_int "$ALLOW_TX_CODE" || ! is_positive_int "$PORT_TX_CODE"; then
+    printf 'Error: ALLOW_TX_CODE and PORT_TX_CODE must be positive integers.\n' >&2
+    exit 1
+fi
+
 validate_bssid() {
     case "$1" in
         00:00:00:00:00:00|02:00:00:00:00:00|"")
@@ -65,11 +79,15 @@ detect_bssid() {
 
 read_wireless_port() {
     parcel=$(service call adb "$PORT_TX_CODE" 2>/dev/null)
-    hex=$(printf '%s\n' "$parcel" | sed -n 's/.*Parcel( *00000000 \([0-9a-fA-F]\{8\}\).*/\1/p' | head -n 1)
+    hex=$(printf '%s\n' "$parcel" | sed -n 's/.*Parcel( *00000000 \([0-9a-fA-F]\{8\}\).*/\1/p' | head -n 1 | tr 'A-F' 'a-f')
     if [ -z "$hex" ] || [ "$hex" = "ffffffff" ] || [ "$hex" = "00000000" ]; then
         return 1
     fi
-    printf '%d\n' "0x$hex"
+    port=$(printf '%d' "0x$hex" 2>/dev/null || true)
+    if [ -z "$port" ] || [ "$port" -le 0 ] || [ "$port" -gt 65535 ]; then
+        return 1
+    fi
+    printf '%d\n' "$port"
 }
 
 if [ -n "$EXPLICIT_BSSID" ]; then
@@ -107,16 +125,18 @@ fi
 
 printf 'Adding %s to trusted wireless debugging networks...\n' "$BSSID"
 RESULT=$(service call adb "$ALLOW_TX_CODE" i32 1 s16 "$BSSID" 2>&1)
-case "$RESULT" in
-    *"Parcel(00000000"*)
-        ;;
-    *)
-        printf 'Error: binder transaction failed: %s\n' "$RESULT" >&2
-        exit 1
-        ;;
-esac
+if ! printf '%s\n' "$RESULT" | grep -Eq 'Parcel\([[:space:]]*00000000'; then
+    printf 'Error: binder transaction failed: %s\n' "$RESULT" >&2
+    exit 1
+fi
 
 sleep 2
+
+ADB_DUMP=$(dumpsys adb 2>/dev/null || true)
+if ! printf '%s\n' "$ADB_DUMP" | grep -qiF "$BSSID"; then
+    printf 'Error: BSSID %s was not found in dumpsys adb keystore output.\n' "$BSSID" >&2
+    exit 1
+fi
 
 NEW_STATE=$(settings get global adb_wifi_enabled 2>/dev/null | tr -d '\r')
 if [ "$NEW_STATE" != "1" ]; then
