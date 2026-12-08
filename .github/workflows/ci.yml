@@ -221,10 +221,13 @@ jobs:
               }
               finally {
                 $ErrorActionPreference = $prevPref
+                $global:LASTEXITCODE = 0
               }
               if ($badExit -eq 0) { throw "$shellExe should have rejected placeholder BSSID" }
+              Write-Output "$shellExe mock ADB tests passed."
             }
           }
           finally {
             Remove-Item -Recurse -Force $mockRoot -ErrorAction SilentlyContinue
           }
+          exit 0
